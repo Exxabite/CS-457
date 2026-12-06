@@ -4,6 +4,8 @@ import argparse
 import queue
 import selectors
 import socket
+import time
+import uuid
 from dataclasses import dataclass, field
 
 if __package__:
@@ -26,6 +28,7 @@ class ClientConnection:
     output: bytearray = field(default_factory=bytearray)
     joined: bool = False
     close_after_write: bool = False
+    alias: str | None = None
 
 
 def parse_port(value):
@@ -59,6 +62,9 @@ class GameServer:
         self.clients = {}
         self.game = GameSession()
         self.message_queue = queue.Queue()
+        self.disconnected_players = {}
+        self.live_aliases = {}
+        self.disconnect_grace_seconds = 60
         self.selector.register(self.server, selectors.EVENT_READ)
 
     def run(self):
@@ -66,12 +72,13 @@ class GameServer:
         try:
             print(f"[*] Server listening on {HOST}:{self.server.getsockname()[1]}")
             while True:
-                for key, mask in self.selector.select():
+                for key, mask in self.selector.select(timeout=1):
                     if key.fileobj is self.server:
                         self._accept_clients()
                     else:
                         self._handle_client_event(key.fileobj, mask)
                 self._process_messages()
+                self._expire_disconnected()
         except KeyboardInterrupt:
             print("\n[*] Shutting down server.")
         finally:
@@ -180,7 +187,7 @@ class GameServer:
                         state.close_after_write = True
                         self._update_events(client_socket)
             elif event == "disconnect":
-                self._close_connection(client_socket)
+                self._close_connection(client_socket, preserve=True)
 
     def _handle_message(self, client_socket, message):
         """Route a decoded game message through the session logic, including disconnects."""
@@ -190,6 +197,8 @@ class GameServer:
 
         message_type = message["message"]
         if not state.joined:
+            if message_type == "CONNECT":
+                state._pending_alias = self._extract_alias(message["payload"])
             self._handle_unjoined_message(client_socket, state, message_type)
             return
 
@@ -212,6 +221,30 @@ class GameServer:
             )
             return
 
+        alias = getattr(state, "_pending_alias", None)
+        if alias:
+            if alias in self.live_aliases:
+                if self.live_aliases[alias] is not client_socket:
+                    self._queue_message(
+                        client_socket,
+                        "ERROR",
+                        {"code": "ALREADY_CONNECTED", "reason": "That player alias/ID is already connected."},
+                    )
+                    state.close_after_write = True
+                    self._update_events(client_socket)
+                    return
+            suspended = self.disconnected_players.get(alias)
+            if suspended is not None and suspended["expires_at"] > time.monotonic():
+                old_socket = suspended["socket"]
+                del self.disconnected_players[alias]
+                actions = self.game.reconnect(old_socket, client_socket)
+                state.alias = alias
+                state.joined = True
+                self.live_aliases[alias] = client_socket
+                self._deliver_actions(actions)
+                print(f"[+] Player reconnected: {alias}")
+                return
+
         actions = self.game.connect(client_socket)
         is_busy = any(
             action.message == "ERROR" and action.payload.get("code") == "BUSY"
@@ -219,6 +252,8 @@ class GameServer:
         )
         if not is_busy:
             state.joined = True
+            state.alias = alias or f"player-{uuid.uuid4().hex}"
+            self.live_aliases[state.alias] = client_socket
         self._deliver_actions(actions)
         if is_busy:
             state.close_after_write = True
@@ -268,8 +303,16 @@ class GameServer:
         except (KeyError, OSError):
             self._close_connection(client_socket)
 
-    def _close_connection(self, client_socket):
-        """Remove a client from the game and close its socket after notifying the session."""
+    def _extract_alias(self, payload):
+        """Get a stable player alias/ID from supported CONNECT payload forms."""
+        for key in ("alias", "player_id", "id"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _close_connection(self, client_socket, preserve=False):
+        """Close a socket; preserve joined-player state for socket drops."""
         state = self.clients.pop(client_socket, None)
         if state is None:
             return
@@ -284,8 +327,44 @@ class GameServer:
             pass
 
         print(f"[-] Client disconnected: {state.address}")
+        if state.joined and preserve:
+            alias = state.alias
+            if alias:
+                self.live_aliases.pop(alias, None)
+                self.disconnected_players[alias] = {
+                    "socket": client_socket,
+                    "symbol": self.game.players.get(client_socket),
+                    "expires_at": time.monotonic() + self.disconnect_grace_seconds,
+                }
+                for player_id in self.game.players:
+                    if player_id is not client_socket:
+                        self._queue_message(
+                            player_id,
+                            "ERROR",
+                            {
+                                "code": "TEMPORARILY_DISCONNECTED",
+                                "reason": f"Player {alias} disconnected; reconnect within 60 seconds.",
+                            },
+                        )
+                print(f"[!] Player temporarily disconnected: {alias}")
+            return
         if state.joined:
+            if state.alias:
+                self.live_aliases.pop(state.alias, None)
+                self.disconnected_players.pop(state.alias, None)
             self._deliver_actions(self.game.disconnect(client_socket))
+
+    def _expire_disconnected(self):
+        """Remove disconnected players after the reconnection grace period."""
+        now = time.monotonic()
+        for alias, session in list(self.disconnected_players.items()):
+            if session["expires_at"] > now:
+                continue
+
+            del self.disconnected_players[alias]
+            old_socket = session["socket"]
+            self._deliver_actions(self.game.disconnect(old_socket))
+            print(f"[!] Reconnection grace expired: {alias}")
 
 
 def start_server(port):

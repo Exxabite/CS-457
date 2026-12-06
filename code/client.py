@@ -26,6 +26,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Play Tic Tac Toe over TCP.")
     parser.add_argument("-i", "--host", required=True, help="server hostname or IPv4 address")
     parser.add_argument("-p", "--port", required=True, type=parse_port)
+    parser.add_argument("-a", "--alias", help="stable player alias/ID for reconnection")
     return parser.parse_args(argv)
 
 
@@ -48,7 +49,7 @@ def format_board(board):
 
 
 class GameClient:
-    def __init__(self, client_socket):
+    def __init__(self, client_socket, alias=None):
         """Initialize the client socket, synchronization primitives, and game state."""
         self.socket = client_socket
         self.state_lock = threading.Lock()
@@ -58,6 +59,8 @@ class GameClient:
         self.symbol = None
         self.my_turn = False
         self.board = [[None] * 3 for _ in range(3)]
+        self.alias = alias
+        self.scores = {"X": 0, "O": 0, "DRAW": 0}
 
     def send(self, message_type, payload):
         """Encode and send one protocol message to the server."""
@@ -101,6 +104,8 @@ class GameClient:
                 self._handle_turn(payload)
             case "STATE_ASSERT":
                 self._handle_state_assert(payload)
+            case "STATE_RESUME":
+                self._handle_state_resume(payload)
             case "ERROR":
                 self._handle_error(payload)
             case "GAME_OVER":
@@ -142,6 +147,24 @@ class GameClient:
         print("Board updated:")
         print(format_board(payload["board"]))
 
+    def _handle_state_resume(self, payload):
+        """Restore the local game state after reconnecting."""
+        with self.state_lock:
+            self.board = payload["board"]
+            if "scores" in payload:
+                self.scores = payload["scores"]
+            if "your_symbol" in payload:
+                self.symbol = payload["your_symbol"]
+            active_turn = payload.get("active_turn", payload["next_turn"])
+            self.my_turn = active_turn == self.symbol
+            phase = payload.get("phase")
+            if phase:
+                self.phase = phase
+        print("Game resumed.")
+        print(format_board(payload["board"]))
+        if payload["next_turn"] is not None:
+            print(f"Active turn: {payload['next_turn']}")
+
     def _handle_error(self, payload):
         """Display a server error and update state when a rematch is declined."""
         print(f"Error [{payload['code']}]: {payload['reason']}")
@@ -163,7 +186,7 @@ class GameClient:
 
     def run_input_loop(self):
         """Run the interactive command loop and cleanly stop the receiver and socket."""
-        self.send("CONNECT", {})
+        self.send("CONNECT", {"alias": self.alias} if self.alias else {})
         receiver = threading.Thread(target=self.receive_messages, daemon=True)
         receiver.start()
 
@@ -248,7 +271,7 @@ def main(argv=None):
         return 1
 
     print(f"Connected to {args.host}:{args.port}.")
-    GameClient(client_socket).run_input_loop()
+    GameClient(client_socket, args.alias).run_input_loop()
     return 0
 
 
