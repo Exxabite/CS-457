@@ -17,6 +17,7 @@ MESSAGE_TYPES = {
     "DISCONNECT",
     "GAME_OVER",
     "PLAY_AGAIN",
+    "STATE_RESUME",
 }
 
 
@@ -42,9 +43,16 @@ def _validate_board(board):
 
 
 def _validate_connect(payload):
-    """Check that a CONNECT message has an empty payload."""
-    if payload:
-        raise ProtocolError("CONNECT payload must be empty.")
+    """Check that a CONNECT payload is empty or contains a player alias/ID."""
+    if not payload:
+        return
+    if set(payload) not in ({"alias"}, {"player_id"}, {"id"}):
+        raise ProtocolError("CONNECT payload must contain only an alias, player_id, or id.")
+    alias = next(iter(payload.values()))
+    if not isinstance(alias, str) or not alias.strip():
+        raise ProtocolError("CONNECT player alias/ID must be a non-empty string.")
+    if len(alias) > 128:
+        raise ProtocolError("CONNECT player alias/ID is too long.")
 
 
 def _validate_state_change(payload):
@@ -107,6 +115,19 @@ def _validate_state_assert(payload):
         raise ProtocolError("STATE_ASSERT next_turn must be X, O, or null.")
 
 
+def _validate_state_resume(payload):
+    """Check that a resumed game state contains a valid board and turn."""
+    if "board" not in payload or "next_turn" not in payload:
+        raise ProtocolError("STATE_RESUME requires board and next_turn.")
+    allowed = {"board", "next_turn", "active_turn", "phase", "scores", "your_symbol"}
+    if set(payload) - allowed:
+        raise ProtocolError("STATE_RESUME has an invalid payload.")
+    if not _validate_board(payload["board"]):
+        raise ProtocolError("STATE_RESUME board is invalid.")
+    if payload["next_turn"] is not None and not _is_symbol(payload["next_turn"]):
+        raise ProtocolError("STATE_RESUME next_turn must be X, O, or null.")
+
+
 def _validate_error(payload):
     """Check that an ERROR payload contains string code and reason fields."""
     if set(payload) != {"code", "reason"}:
@@ -158,6 +179,8 @@ def validate_message(message):
             _validate_turn(payload)
         case "STATE_ASSERT":
             _validate_state_assert(payload)
+        case "STATE_RESUME":
+            _validate_state_resume(payload)
         case "ERROR":
             _validate_error(payload)
         case "GAME_OVER":

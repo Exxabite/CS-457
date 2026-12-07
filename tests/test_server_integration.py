@@ -126,6 +126,32 @@ class ServerIntegrationTests(unittest.TestCase):
         replacement.receive_type("GAME_START")
         player_x.receive_type("TURN")
 
+    def test_temporary_disconnect_and_alias_reconnect(self):
+        player_x = self.connect_client()
+        player_x.send("CONNECT", {"alias": "alice"})
+        player_x.receive_type("LOBBY_WAIT")
+
+        player_o = self.connect_client()
+        player_o.send("CONNECT", {"alias": "bob"})
+        self.assertEqual(player_x.receive_type("GAME_START")["payload"]["your_symbol"], "X")
+        self.assertEqual(player_o.receive_type("GAME_START")["payload"]["your_symbol"], "O")
+        player_x.receive_type("TURN")
+
+        player_x.close()
+        notice = player_o.receive_type("ERROR")
+        self.assertEqual(notice["payload"]["code"], "TEMPORARILY_DISCONNECTED")
+
+        replacement = self.connect_client()
+        replacement.send("CONNECT", {"alias": "alice"})
+        resumed_x = replacement.receive_type("STATE_RESUME")
+        resumed_o = player_o.receive_type("STATE_RESUME")
+
+        self.assertEqual(resumed_x["payload"]["next_turn"], "X")
+        self.assertEqual(resumed_x["payload"]["scores"], {"X": 0, "O": 0, "DRAW": 0})
+        self.assertEqual(resumed_x["payload"]["board"], resumed_o["payload"]["board"])
+        self.assertEqual(resumed_x["payload"]["your_symbol"], "X")
+        self.assertEqual(resumed_o["payload"]["your_symbol"], "O")
+
 
 if __name__ == "__main__":
     unittest.main()
