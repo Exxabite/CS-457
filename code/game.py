@@ -18,6 +18,7 @@ class GameSession:
         self.current_turn = None
         self.phase = "WAITING"
         self.rematch_votes = set()
+        self.scores = {"X": 0, "O": 0, "DRAW": 0}
 
     @staticmethod
     def _empty_board():
@@ -73,6 +74,35 @@ class GameSession:
         remaining_player = next(iter(self.players))
         return [self._lobby_wait(remaining_player)]
 
+    def reconnect(self, old_player_id, new_player_id):
+        """Attach a new socket to an existing player without resetting game state."""
+        if old_player_id not in self.players:
+            return []
+
+        symbol = self.players.pop(old_player_id)
+        self.players[new_player_id] = symbol
+        if old_player_id in self.rematch_votes:
+            self.rematch_votes.remove(old_player_id)
+            self.rematch_votes.add(new_player_id)
+
+        actions = []
+        for player_id, player_symbol in self.players.items():
+            actions.append(
+                GameAction(
+                    player_id,
+                    "STATE_RESUME",
+                    {
+                        "board": self._copy_board(),
+                        "next_turn": self.current_turn,
+                        "active_turn": self.current_turn,
+                        "phase": self.phase,
+                        "scores": self._copy_scores(),
+                        "your_symbol": player_symbol,
+                    },
+                )
+            )
+        return actions
+
     def _move(self, player_id, payload):
         """Apply a valid move and return actions for errors, completion, or the next turn."""
         if self.phase != "PLAYING":
@@ -100,6 +130,10 @@ class GameSession:
         """End the current game and broadcast its final board and result."""
         self.phase = "GAME_OVER"
         self.current_turn = None
+        if result == "DRAW":
+            self.scores["DRAW"] += 1
+        else:
+            self.scores[winner] += 1
         actions = self._broadcast(
             "STATE_ASSERT",
             {"board": self._copy_board(), "next_turn": None},
@@ -192,6 +226,10 @@ class GameSession:
     def _copy_board(self):
         """Return a row-by-row copy of the current board."""
         return [row.copy() for row in self.board]
+
+    def _copy_scores(self):
+        """Return a copy of the score counters."""
+        return dict(self.scores)
 
     def _broadcast(self, message, payload):
         """Create one game action for each connected player."""
